@@ -1,0 +1,154 @@
+version: "3.9"
+
+# ==========================================================================
+# RomM stack — self-hosted retro emulation portal (до PS1 включительно)
+# Компоненты: RomM (веб-эмулятор + библиотека), MariaDB, Redis (кэш/очереди),
+# Traefik (reverse proxy + TLS для внутреннего домена).
+#
+# Перед запуском:
+#   1. Сгенерируй секрет:  openssl rand -hex 32   -> ROMM_AUTH_SECRET_KEY
+#   2. Поменяй все пароли/секреты ниже (не используй значения по умолчанию!)
+#   3. Положи свою библиотеку ROM'ов в ./library/<Platform>/... по структуре,
+#      которую понимает RomM (см. https://docs.romm.app)
+#   4. (опционально) получи IGDB API ключ через Twitch Dev Console для метаданных
+# ==========================================================================
+
+networks:
+  romm-internal:
+    driver: bridge
+  romm-edge:
+    driver: bridge
+
+volumes:
+  romm_resources:
+  romm_redis_data:
+  mariadb_data:
+  traefik_acme:
+
+services:
+
+  # --------------------------------------------------------------------
+  # Reverse proxy: TLS-терминация + basic routing внутри корп-сегмента
+  # --------------------------------------------------------------------
+  traefik:
+    image: traefik:v3.1
+    container_name: romm-traefik
+    restart: unless-stopped
+    command:
+      - "--providers.docker=true"
+      - "--providers.docker.exposedbydefault=false"
+      - "--entrypoints.web.address=:80"
+      - "--entrypoints.websecure.address=:443"
+      # Для внутреннего корп-домена проще использовать свой internal CA
+      # или самоподписанный сертификат вместо ACME/Let's Encrypt.
+      - "--api.dashboard=false"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - traefik_acme:/acme
+      # - ./certs:/certs:ro   # смонтируй сюда корп. сертификат, если нужен TLS
+    networks:
+      - romm-edge
+
+  # --------------------------------------------------------------------
+  # RomM — веб-эмулятор и библиотека игр
+  # --------------------------------------------------------------------
+  romm:
+    image: rommapp/romm:latest
+    container_name: romm
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - ROMM_AUTH_SECRET_KEY=CHANGE_ME_openssl_rand_hex_32
+      - DB_HOST=romm-db
+      - DB_PORT=3306
+      - DB_NAME=romm
+      - DB_USER=romm-user
+      - DB_PASSWD=CHANGE_ME_DB_PASSWORD
+      - REDIS_HOST=romm-redis
+      - REDIS_PORT=6379
+      # Метаданные (необязательно, но сильно улучшает вид библиотеки)
+      - IGDB_CLIENT_ID=
+      - IGDB_CLIENT_SECRET=
+      - STEAMGRIDDB_API_KEY=
+      # RetroAchievements — даёт готовую систему очков/трофеев (рейтинг)
+      - RETROACHIEVEMENTS_API_KEY=
+    volumes:
+      - ./config:/romm/config
+      - ./library:/romm/library
+      - romm_resources:/romm/resources
+    depends_on:
+      - romm-db
+      - romm-redis
+    networks:
+      - romm-internal
+      - romm-edge
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.romm.rule=Host(`retro.corp.local`)"
+      - "traefik.http.routers.romm.entrypoints=websecure"
+      - "traefik.http.routers.romm.tls=true"
+      - "traefik.http.services.romm.loadbalancer.server.port=8080"
+
+  romm-db:
+    image: mariadb:11
+    container_name: romm-db
+    restart: unless-stopped
+    environment:
+      - MYSQL_ROOT_PASSWORD=CHANGE_ME_ROOT_PASSWORD
+      - MYSQL_DATABASE=romm
+      - MYSQL_USER=romm-user
+      - MYSQL_PASSWORD=CHANGE_ME_DB_PASSWORD
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    networks:
+      - romm-internal
+
+  romm-redis:
+    image: redis:7-alpine
+    container_name: romm-redis
+    restart: unless-stopped
+    volumes:
+      - romm_redis_data:/data
+    networks:
+      - romm-internal
+
+  # --------------------------------------------------------------------
+  # ЗАГОТОВКА: сервис активности "кто сейчас играет"
+  # RomM не отдаёт live-статус из коробки, поэтому нужен небольшой
+  # опросчик его REST API (/api/users, /api/stats, /api/rom/{id}/...).
+  # Ниже — просто плейсхолдер под такой сервис (python/flask или node),
+  # который раз в N секунд опрашивает RomM и пишет статус в свою БД,
+  # а фронтом отдаёт простую страницу или прокидывает метрики в Grafana.
+  # --------------------------------------------------------------------
+  # activity-monitor:
+  #   build: ./activity-monitor
+  #   container_name: romm-activity-monitor
+  #   restart: unless-stopped
+  #   environment:
+  #     - ROMM_API_URL=http://romm:8080
+  #     - POLL_INTERVAL=15
+  #   networks:
+  #     - romm-internal
+  #     - romm-edge
+  #   labels:
+  #     - "traefik.enable=true"
+  #     - "traefik.http.routers.activity.rule=Host(`retro-activity.corp.local`)"
+  #     - "traefik.http.routers.activity.entrypoints=websecure"
+  #     - "traefik.http.routers.activity.tls=true"
+
+  # --------------------------------------------------------------------
+  # ЗАГОТОВКА: SSO / auth-прокси для корп-сегмента (LDAP/AD)
+  # Ставится перед RomM в Traefik-цепочке как forward-auth middleware.
+  # --------------------------------------------------------------------
+  # authelia:
+  #   image: authelia/authelia:latest
+  #   container_name: romm-authelia
+  #   restart: unless-stopped
+  #   volumes:
+  #     - ./authelia:/config
+  #   networks:
+  #     - romm-edge
